@@ -470,6 +470,12 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                         .help("Filepath or URL to a keypair"),
                 )
                 .arg(
+                    Arg::new("confirm_key")
+                        .long("confirm-key")
+                        .takes_value(false)
+                        .help("Confirm the public key on a hardware wallet's display"),
+                )
+                .arg(
                     Arg::new(SKIP_SEED_PHRASE_VALIDATION_ARG.name)
                         .long(SKIP_SEED_PHRASE_VALIDATION_ARG.long)
                         .help(SKIP_SEED_PHRASE_VALIDATION_ARG.help),

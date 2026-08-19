@@ -793,7 +793,7 @@ pub fn signer_from_path_with_config(
                     locator,
                     derivation_path.unwrap_or_default(),
                     wallet_manager,
-                    matches.is_present("confirm_key"),
+                    matches.try_contains_id("confirm_key").unwrap_or(false),
                     keypair_name,
                 )?))
             } else {
@@ -921,7 +921,7 @@ pub fn resolve_signer_from_path(
                     locator,
                     derivation_path.unwrap_or_default(),
                     wallet_manager,
-                    matches.is_present("confirm_key"),
+                    matches.try_contains_id("confirm_key").unwrap_or(false),
                     keypair_name,
                 )
                 .map(|keypair| keypair.path)?;
