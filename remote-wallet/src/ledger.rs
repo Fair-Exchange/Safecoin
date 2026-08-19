@@ -13,8 +13,14 @@ use {
     crate::{ledger_error::LedgerError, locator::Manufacturer},
     log::*,
     num_traits::FromPrimitive,
+    parking_lot::Mutex,
     solana_sdk::{pubkey::Pubkey, signature::Signature},
-    std::{cmp::min, convert::TryFrom},
+    std::{
+        cmp::min,
+        convert::TryFrom,
+        io::{Read, Write},
+        net::TcpStream,
+    },
 };
 
 static CHECK_MARK: Emoji = Emoji("✅ ", "");
@@ -86,10 +92,22 @@ pub struct LedgerSettings {
     pub pubkey_display: PubkeyDisplayMode,
 }
 
+/// Where a `LedgerWallet` sends its APDUs.
+#[cfg(feature = "hidapi")]
+pub enum Transport {
+    /// A physical device, reached over USB HID.
+    Hid(hidapi::HidDevice),
+    /// A Speculos emulator, reached over its raw APDU socket.
+    ///
+    /// For development against a simulator only. The emulator has no secure element and is
+    /// started from a seed phrase in the clear, so a key it holds is not a secret.
+    Speculos(Mutex<TcpStream>),
+}
+
 /// Ledger Wallet device
 pub struct LedgerWallet {
     #[cfg(feature = "hidapi")]
-    pub device: hidapi::HidDevice,
+    pub transport: Transport,
     pub pretty_path: String,
     pub version: FirmwareVersion,
 }
@@ -103,8 +121,20 @@ impl fmt::Debug for LedgerWallet {
 #[cfg(feature = "hidapi")]
 impl LedgerWallet {
     pub fn new(device: hidapi::HidDevice) -> Self {
+        Self::with_transport(Transport::Hid(device))
+    }
+
+    /// Connect to a Speculos emulator's raw APDU socket, e.g. `127.0.0.1:9999`.
+    pub fn new_speculos(address: &str) -> Result<Self, RemoteWalletError> {
+        let stream = TcpStream::connect(address).map_err(|err| {
+            RemoteWalletError::InvalidInput(format!("could not reach Speculos at {address}: {err}"))
+        })?;
+        Ok(Self::with_transport(Transport::Speculos(Mutex::new(stream))))
+    }
+
+    fn with_transport(transport: Transport) -> Self {
         Self {
-            device,
+            transport,
             pretty_path: String::default(),
             version: FirmwareVersion::new(0, 0, 0),
         }
@@ -125,8 +155,9 @@ impl LedgerWallet {
     //		* APDU_LENGTH 	        (1 byte (2 bytes DEPRECATED))
     //		* APDU_Payload				(Variable)
     //
-    fn write(
+    fn hid_write(
         &self,
+        device: &hidapi::HidDevice,
         command: u8,
         p1: u8,
         p2: u8,
@@ -189,7 +220,7 @@ impl LedgerWallet {
                 chunk[header..header + size].copy_from_slice(&data[offset..offset + size]);
             }
             trace!("Ledger write {:?}", &hid_chunk[..]);
-            let n = self.device.write(&hid_chunk[..])?;
+            let n = device.write(&hid_chunk[..])?;
             if n < size + header {
                 return Err(RemoteWalletError::Protocol("Write data size mismatch"));
             }
@@ -214,14 +245,14 @@ impl LedgerWallet {
     //		* APDU_LENGTH				(1 byte)
     //		* APDU_Payload				(Variable)
     //
-    fn read(&self) -> Result<Vec<u8>, RemoteWalletError> {
+    fn hid_read(&self, device: &hidapi::HidDevice) -> Result<Vec<u8>, RemoteWalletError> {
         let mut message_size = 0;
         let mut message = Vec::new();
 
         // terminate the loop if `sequence_number` reaches its max_value and report error
         for chunk_index in 0..=0xffff {
             let mut chunk: [u8; HID_PACKET_SIZE] = [0; HID_PACKET_SIZE];
-            let chunk_size = self.device.read(&mut chunk)?;
+            let chunk_size = device.read(&mut chunk)?;
             trace!("Ledger read {:?}", &chunk[..]);
             if chunk_size < LEDGER_TRANSPORT_HEADER_LEN
                 || chunk[0] != 0x01
@@ -262,6 +293,50 @@ impl LedgerWallet {
         Ok(message)
     }
 
+    /// Send one APDU over the emulator's raw socket.
+    ///
+    /// Speculos takes a whole APDU behind a big-endian u32 length and answers the same way, with
+    /// the status word appended, so none of the HID chunking above applies.
+    fn speculos_exchange(
+        &self,
+        stream: &Mutex<TcpStream>,
+        command: u8,
+        p1: u8,
+        p2: u8,
+        data: &[u8],
+        outdated_app: bool,
+    ) -> Result<Vec<u8>, RemoteWalletError> {
+        let mut apdu = vec![APDU_CLA, command, p1, p2];
+        if outdated_app {
+            apdu.push((data.len() >> 8) as u8);
+        }
+        apdu.push(data.len() as u8);
+        apdu.extend_from_slice(data);
+        trace!("Speculos write {:?}", &apdu);
+
+        let socket_error =
+            |err: std::io::Error| RemoteWalletError::Hid(format!("Speculos socket: {err}"));
+
+        let mut stream = stream.lock();
+        stream
+            .write_all(&(apdu.len() as u32).to_be_bytes())
+            .and_then(|()| stream.write_all(&apdu))
+            .and_then(|()| stream.flush())
+            .map_err(socket_error)?;
+
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).map_err(socket_error)?;
+        let mut message = vec![0_u8; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut message).map_err(socket_error)?;
+        let mut status = [0_u8; 2];
+        stream.read_exact(&mut status).map_err(socket_error)?;
+
+        let status = u16::from_be_bytes(status) as usize;
+        trace!("Speculos status {:x}", status);
+        Self::parse_status(status)?;
+        Ok(message)
+    }
+
     fn _send_apdu(
         &self,
         command: u8,
@@ -270,19 +345,47 @@ impl LedgerWallet {
         data: &[u8],
         outdated_app: bool,
     ) -> Result<Vec<u8>, RemoteWalletError> {
-        self.write(command, p1, p2, data, outdated_app)?;
-        if p1 == P1_CONFIRM && is_last_part(p2) {
+        let awaiting_approval = p1 == P1_CONFIRM && is_last_part(p2);
+        if awaiting_approval {
             println!(
                 "Waiting for your approval on {} {}",
                 self.name(),
                 self.pretty_path
             );
-            let result = self.read()?;
-            println!("{}Approved", CHECK_MARK);
-            Ok(result)
-        } else {
-            self.read()
         }
+        let result = match &self.transport {
+            Transport::Hid(device) => {
+                self.hid_write(device, command, p1, p2, data, outdated_app)?;
+                self.hid_read(device)
+            }
+            Transport::Speculos(stream) => {
+                self.speculos_exchange(stream, command, p1, p2, data, outdated_app)
+            }
+        }?;
+        if awaiting_approval {
+            println!("{}Approved", CHECK_MARK);
+        }
+        Ok(result)
+    }
+
+    /// Device info for an emulator, which has no USB metadata to report.
+    pub fn read_speculos_device(
+        &mut self,
+        address: &str,
+    ) -> Result<RemoteWalletInfo, RemoteWalletError> {
+        self.version = self.get_firmware_version()?;
+        let (pubkey, error) = match self.get_pubkey(&DerivationPath::default(), false) {
+            Ok(pubkey) => (pubkey, None),
+            Err(err) => (Pubkey::default(), Some(err)),
+        };
+        Ok(RemoteWalletInfo {
+            model: "speculos".to_string(),
+            manufacturer: Manufacturer::Ledger,
+            serial: address.to_string(),
+            host_device_path: address.to_string(),
+            pubkey,
+            error,
+        })
     }
 
     fn send_apdu(

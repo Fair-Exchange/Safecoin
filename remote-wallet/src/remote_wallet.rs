@@ -23,6 +23,14 @@ use {
 const HID_GLOBAL_USAGE_PAGE: u16 = 0xFF00;
 const HID_USB_DEVICE_CLASS: u8 = 0;
 
+/// Environment variable that points `usb://ledger` at a Speculos emulator instead of a USB device.
+///
+/// Holds the emulator's raw APDU socket, e.g. `SAFECOIN_LEDGER_SPECULOS=127.0.0.1:9999`. When it
+/// is set, device enumeration returns that emulator and nothing else, so a physical Ledger plugged
+/// in at the same time is ignored. Development only: an emulator is seeded from a phrase in the
+/// clear and keeps no secrets.
+pub const SPECULOS_ENV_VAR: &str = "SAFECOIN_LEDGER_SPECULOS";
+
 /// Remote wallet error.
 #[derive(Error, Debug, Clone)]
 pub enum RemoteWalletError {
@@ -109,6 +117,9 @@ impl RemoteWalletManager {
     /// Note: this method iterates over and updates all devices
     #[cfg(feature = "hidapi")]
     pub fn update_devices(&self) -> Result<usize, RemoteWalletError> {
+        if let Ok(address) = std::env::var(SPECULOS_ENV_VAR) {
+            return self.update_speculos_device(&address);
+        }
         let mut usb = self.usb.lock();
         usb.refresh_devices()?;
         let devices = usb.device_list();
@@ -153,6 +164,24 @@ impl RemoteWalletManager {
         }
 
         Ok(num_curr_devices - num_prev_devices)
+    }
+
+    /// Present a running Speculos emulator as the one connected device.
+    #[cfg(feature = "hidapi")]
+    fn update_speculos_device(&self, address: &str) -> Result<usize, RemoteWalletError> {
+        let num_prev_devices = self.devices.read().len();
+
+        let mut ledger = LedgerWallet::new_speculos(address)?;
+        let info = ledger.read_speculos_device(address)?;
+        ledger.pretty_path = info.get_pretty_path();
+        info!("Using the Speculos emulator at {address} in place of a USB device");
+
+        *self.devices.write() = vec![Device {
+            path: address.to_string(),
+            info,
+            wallet_type: RemoteWalletType::Ledger(Arc::new(ledger)),
+        }];
+        Ok(1_usize.saturating_sub(num_prev_devices))
     }
 
     #[cfg(not(feature = "hidapi"))]
